@@ -21,6 +21,21 @@ export function putArc(document,arc){
 }
 export function removeArc(document,id){const next=canonicalArcs(document);next.music.arcs=next.music.arcs.filter(a=>a.id!==id);next.music.pendingArcs=(next.music.pendingArcs||[]).filter(a=>a.id!==id);return normalizeMusicDocument(next);}
 export function locateNote(doc,id){for(let row=0;row<doc.rows.length;row++){const note=doc.rows[row].notes.findIndex(n=>n.id===id);if(note>=0)return {row,note};}return null;}
+// 一个孤立的连音标记也可能是终点。曲末没有后继时，只采用用户选中的较早端点，不猜范围。
+export function pendingArcDraft(doc,arc,cursor){
+ const notes=doc.rows.flatMap(row=>row.notes);
+ const selected=doc.rows[cursor.row]?.notes[cursor.note];
+ const allowed=note=>arcEndpointAllowed(note,arc.number);
+ const start=notes.find(note=>note.id===arc.fromNoteId)??selected;
+ if(!allowed(start))return null;
+ const index=notes.indexOf(start),following=notes.slice(index+1);
+ const end=following.find(note=>note.id===arc.toNoteId&&allowed(note))??following.find(allowed);
+ if(end)return {...arc,fromNoteId:start.id,toNoteId:end.id};
+ if(arc.number&&!arc.toNoteId&&allowed(selected)&&notes.indexOf(selected)<index){
+  return {...arc,fromNoteId:selected.id,toNoteId:start.id};
+ }
+ return null;
+}
 // Exact unchanged edges and uniquely identifiable interior notes retain identity.
 // Repeated/edited ambiguous content is deliberately not matched by ordinal position.
 export function stableTextMatches(oldNotes,newNotes){

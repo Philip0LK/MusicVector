@@ -44,6 +44,8 @@ export function connectionTuplets(source,entries,base){
  for(const a of source.arcs||[]){if(!a.number)continue;const x=entries.findIndex(n=>n.id===a.fromNoteId),y=entries.findIndex(n=>n.id===a.toNoteId);
  const ids=x<0||y<0?[a.fromNoteId,a.toNoteId]:entries.slice(Math.min(x,y),Math.max(x,y)+1).map(n=>n.id);
  const meter=meterAt(ids[0],entries,source.meterChanges||[],base);
- groups.push({id:'connection-tuplet:'+a.id,actual:a.number,normal:a.normal??inferredNormal(a.number,meter),memberIds:ids});}
+ // 识别结果只有连音数，按编辑器同一套规则补齐 2–9 连音的比例；不覆盖手动设置。
+ const normal=a.normal??(Number.isInteger(a.number)&&a.number>=2&&a.number<=9?defaultNormal(a.number,meter):null);
+ groups.push({id:'connection-tuplet:'+a.id,actual:a.number,normal,memberIds:ids});}
  return groups;
 }
