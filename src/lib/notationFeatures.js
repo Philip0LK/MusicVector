@@ -36,14 +36,22 @@ export function stepNormal(actual,meter,current,direction){
  const next=index+(direction==='up'?1:-1);
  return options[Math.max(0,Math.min(options.length-1,next))];
 }
-export function meterAt(noteId,entries,changes,base){
- let current=base;for(const entry of entries){const change=changes.find(c=>c.noteId===entry.id);if(change&&!change.onlyMeasure)current=change.meter;if(entry.id===noteId)return change?.meter||current;}return current;
+// 引擎和编辑器共用已经生效的整小节拍号，不能只看落在变拍标记上的首音。
+export function metersByNote(measures){
+ const meters=new Map();
+ for(const measure of measures)for(const id of measure.noteIds){
+  if(!meters.has(id))meters.set(id,measure.meter);
+ }
+ return meters;
 }
-export function connectionTuplets(source,entries,base){
+export function connectionTuplets(source,entries,base,measures){
+ const meters=metersByNote(measures);
  const groups=(source.tuplets||[]).filter(t=>!String(t.id).startsWith('connection-tuplet:'));
  for(const a of source.arcs||[]){if(!a.number)continue;const x=entries.findIndex(n=>n.id===a.fromNoteId),y=entries.findIndex(n=>n.id===a.toNoteId);
  const ids=x<0||y<0?[a.fromNoteId,a.toNoteId]:entries.slice(Math.min(x,y),Math.max(x,y)+1).map(n=>n.id);
- const meter=meterAt(ids[0],entries,source.meterChanges||[],base);
- groups.push({id:'connection-tuplet:'+a.id,actual:a.number,normal:a.normal??inferredNormal(a.number,meter),memberIds:ids});}
+ const meter=meters.get(ids[0])??base;
+ // 识别结果只有连音数，按编辑器同一套规则补齐 2–9 连音的比例；不覆盖手动设置。
+ const normal=a.normal??(Number.isInteger(a.number)&&a.number>=2&&a.number<=9?defaultNormal(a.number,meter):null);
+ groups.push({id:'connection-tuplet:'+a.id,actual:a.number,normal,memberIds:ids});}
  return groups;
 }

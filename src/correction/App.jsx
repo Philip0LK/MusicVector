@@ -1,8 +1,8 @@
 import {annotationDots} from '../lib/musicStructure.js';
 import {cropPolygonStyle,editingCropRect,adjustCropEdge} from '../cropGeometry.js';
-import {inferredNormal,normalOptions,defaultNormal,stepNormal} from '../lib/notationFeatures.js';
+import {metersByNote,normalOptions,defaultNormal,stepNormal} from '../lib/notationFeatures.js';
 import {compactDocument,readDraft,writeDraft} from './draftStore.js';
-import {canonicalArcs,putArc,removeArc,locateNote,setMeterChange} from '../lib/arcEditing.js';
+import {openCorrectionDocument,putArc,removeArc,locateNote,setMeterChange,isRhythmEvent,arcEndpointAllowed,pendingArcDraft} from '../lib/arcEditing.js';
 import React,{useState,useEffect,useRef,useLayoutEffect} from 'react';
 import {createDocument,move,edit,replaceText,measures,label,durations,names,fractions,deleteRow} from './model.js';
 import {EngravedRow} from './EngravedRow.jsx';
@@ -17,13 +17,13 @@ const [notationSize,setNotationSize]=useState(24);
 const [arcDraft,setArcDraft]=useState(null);const arcReturn=useRef(null);const draftQueue=useRef(Promise.resolve());
 const commit=next=>setDoc(next);
 const cancelArc=()=>{if(arcReturn.current)setCursor(arcReturn.current);setArcDraft(null);focus()};
-const confirmArc=()=>{if(!arcDraft)return doc;try{const next=putArc(doc,arcDraft);commit(next);setArcDraft(null);focus();return next;}catch(e){setToast(e.message);return doc;}};
+const confirmArc=()=>{if(!arcDraft)return doc;if(arcDraft.untyped){setToast('请选择连音类型');return doc;}try{const next=putArc(doc,{...arcDraft,normal:connectionNormal});commit(next);setArcDraft(null);focus();return next;}catch(e){setToast(e.message);return doc;}};
 
 const selectArc=a=>{if(arcDraft){focus();return;}arcReturn.current={...cursor};setArcDraft({id:a.id,fromNoteId:a.fromNoteId,toNoteId:a.toNoteId,number:a.number??null,normal:a.normal??null});const end=locateNote(doc,a.toNoteId);if(end)setCursor(end);focus()};
 const currentArcs=()=>{const id=doc.rows[cursor.row]?.notes[cursor.note]?.id;if(!id)return[];return doc.music.arcs.filter(a=>a.fromNoteId===id&&locateNote(doc,a.toNoteId));};
 const toggleArc=()=>{if(arcDraft)return;const arcs=currentArcs();if(arcs.length){commit(arcs.reduce((next,a)=>removeArc(next,a.id),doc));focus();return;}beginArc();};
-const beginArc=()=>{if(arcDraft)return;const all=doc.rows.flatMap(r=>r.notes),n=doc.rows[cursor.row].notes[cursor.note];if(!n.degree){setToast('请选择连接的起始音符');return;}const existing=doc.music.arcs.find(a=>a.fromNoteId===n.id&&locateNote(doc,a.toNoteId));if(existing){selectArc(existing);return;}const end=all.slice(all.indexOf(n)+1).find(n=>n.degree);if(!end){setToast('后面没有可连接的音符');return;}arcReturn.current={...cursor};setArcDraft({fromNoteId:n.id,toNoteId:end.id,number:null,normal:null});setCursor(locateNote(doc,end.id));focus()};
-const moveArc=d=>{let target=move(doc.rows,cursor,d);const all=doc.rows.flatMap(r=>r.notes),start=all.findIndex(n=>n.id===arcDraft.fromNoteId);let n=doc.rows[target.row].notes[target.note];if(!n)return;if(!n.degree){const step=d==='left'?-1:1;let index=all.indexOf(n);do{index+=step;n=all[index]}while(n&&!n.degree);if(!n)return;target=locateNote(doc,n.id);}if(all.indexOf(n)<=start)return;setArcDraft(a=>({...a,toNoteId:n.id}));setCursor(target);focus()};
+const beginArc=()=>{if(arcDraft)return;const all=doc.rows.flatMap(r=>r.notes),n=doc.rows[cursor.row].notes[cursor.note];if(!isRhythmEvent(n)){setToast('请选择音符或休止符作为起点');return;}const existing=doc.music.arcs.find(a=>a.fromNoteId===n.id&&locateNote(doc,a.toNoteId));if(existing){selectArc(existing);return;}const following=all.slice(all.indexOf(n)+1),end=(n.degree>0&&following.find(n=>arcEndpointAllowed(n)))||following.find(isRhythmEvent);if(!end){setToast('后面没有可连接的音符或休止符');return;}arcReturn.current={...cursor};setArcDraft({fromNoteId:n.id,toNoteId:end.id,number:null,normal:null,untyped:!arcEndpointAllowed(n)||!arcEndpointAllowed(end)});setCursor(locateNote(doc,end.id));focus()};
+const moveArc=d=>{let target=move(doc.rows,cursor,d);const all=doc.rows.flatMap(r=>r.notes),start=all.findIndex(n=>n.id===arcDraft.fromNoteId),number=arcDraft.untyped||arcDraft.number;let n=doc.rows[target.row].notes[target.note];if(!n)return;if(!arcEndpointAllowed(n,number)){const step=d==='left'?-1:1;let index=all.indexOf(n);do{index+=step;n=all[index]}while(n&&!arcEndpointAllowed(n,number));if(!n)return;target=locateNote(doc,n.id);}if(all.indexOf(n)<=start)return;setArcDraft(a=>({...a,toNoteId:n.id}));setCursor(target);focus()};
 const deleteArc=()=>{if(!arcDraft?.id){cancelArc();return;}commit(removeArc(doc,arcDraft.id));setArcDraft(null);focus()};
 const sourceSelection=useRef(null);
 const textEditor=useRef(null),textCaret=useRef(0);
@@ -36,14 +36,14 @@ useLayoutEffect(()=>{
 },[modal]);
 const editor=useRef(),source=useRef(),imgs=useRef([]),rowsArea=useRef(),overviewRows=useRef([]),cooldown=useRef(0),wheelDelta=useRef(0);
 const [song,setSong]=useState(null);
-useEffect(()=>{const receive=async e=>{if(e.origin!==location.origin||e.source!==parent)return;if(e.data?.type==='correction-init'){const value=e.data;setSong(value.song);setInitial(compactDocument(value.document));let saved;try{saved=await readDraft(value.song.id,value.document)}catch{setSaveState('无法读取本地编辑草稿，请检查数据目录')}setDoc(canonicalArcs(saved?.document||compactDocument(value.document),{key:value.song.key,octave:value.song.octave,bpm:value.song.bpm}));setCursor(saved?.cursor||value.cursor||{row:0,note:0})}if(e.data?.type==='correction-error')setSaveState(e.data.message)};window.addEventListener('message',receive);parent.postMessage({type:'correction-ready'},location.origin);return()=>window.removeEventListener('message',receive)},[]);
+useEffect(()=>{const receive=async e=>{if(e.origin!==location.origin||e.source!==parent)return;if(e.data?.type==='correction-init'){const value=e.data;setSong(value.song);setInitial(compactDocument(value.document));let saved;try{saved=await readDraft(value.song.id,value.document)}catch{setSaveState('无法读取本地编辑草稿，请检查数据目录')}setDoc(openCorrectionDocument(saved?.document||compactDocument(value.document),{key:value.song.key,octave:value.song.octave,bpm:value.song.bpm}));setCursor(saved?.cursor||value.cursor||{row:0,note:0})}if(e.data?.type==='correction-error')setSaveState(e.data.message)};window.addEventListener('message',receive);parent.postMessage({type:'correction-ready'},location.origin);return()=>window.removeEventListener('message',receive)},[]);
 useEffect(()=>{if(!doc||!song)return;let active=true;const timer=setTimeout(()=>{draftQueue.current=draftQueue.current.catch(()=>{}).then(()=>writeDraft(song.id,initial,doc,arcDraft?arcReturn.current:cursor));draftQueue.current.then(()=>{if(active)setSaveState('已保存到本机')},()=>{if(active)setSaveState('编辑草稿保存失败，请检查数据目录后重试')});},200);return()=>{active=false;clearTimeout(timer)}},[doc,cursor,song,initial,Boolean(arcDraft)]);
 const finish=()=>{if(arcDraft)return;const finalDoc=doc;setSaveState('正在保存…');parent.postMessage({type:'correction-save',document:finalDoc,cursor},location.origin)};
 useEffect(()=>{if(toast){const id=setTimeout(()=>setToast(''),3500);return()=>clearTimeout(id)}},[toast]);
 const focus=()=>requestAnimationFrame(()=>editor.current?.focus({preventScroll:true}));
 useEffect(()=>{if(doc)focus()},[Boolean(doc)]);
 useLayoutEffect(()=>{if(!doc||!editor.current)return;const el=editor.current;const resize=()=>setNotationSize(scoreSize(el.clientWidth,el.clientHeight));const ob=new ResizeObserver(resize);ob.observe(el);resize();return()=>ob.disconnect()},[Boolean(doc)]);
-const select=(row,note=0)=>{if(arcDraft){const target=doc.rows[row]?.notes[note],all=doc.rows.flatMap(r=>r.notes);if(!target||!target.degree||all.indexOf(target)<=all.findIndex(n=>n.id===arcDraft.fromNoteId)){setToast('请选择起点之后的音符作为终点');focus();return;}setArcDraft(a=>({...a,toNoteId:target.id}));}sourceSelection.current=null;setCursor({row,note});focus()};
+const select=(row,note=0)=>{if(arcDraft){const target=doc.rows[row]?.notes[note],all=doc.rows.flatMap(r=>r.notes);if(!arcEndpointAllowed(target,arcDraft.untyped||arcDraft.number)||all.indexOf(target)<=all.findIndex(n=>n.id===arcDraft.fromNoteId)){setToast('请选择起点之后可用的音符或休止符作为终点');focus();return;}setArcDraft(a=>({...a,toNoteId:target.id}));}sourceSelection.current=null;setCursor({row,note});focus()};
 const navigate=d=>{sourceSelection.current=null;setCursor(c=>move(doc.rows,c,d));focus()};
 const center=()=>{if(!doc)return;const row=doc.rows[cursor.row],img=imgs.current[row.page],sc=source.current;if(!img||!sc)return;sc.scrollTop+=img.getBoundingClientRect().top-sc.getBoundingClientRect().top+img.clientHeight*((cropRect(row.crop,img.naturalWidth,img.naturalHeight).y)+(cropRect(row.crop,img.naturalWidth,img.naturalHeight).height)/2)-sc.clientHeight/2};
 useEffect(()=>{if(sourceSelection.current===cursor.row)return;center()},[cursor.row,loaded]);
@@ -73,7 +73,7 @@ const keys=e=>{if(modal||e.altKey||e.isComposing)return;
  const dirs={ArrowUp:'up',ArrowDown:'down',ArrowLeft:'left',ArrowRight:'right'};
  if(arcDraft){
   // 占几个同类音的时长可见时，上下键改为调这个值（其余方向键仍移动连接终点）。
-  if(normalFieldVisible&&(e.key==='ArrowUp'||e.key==='ArrowDown')){e.preventDefault();changeConnection(arcDraft.number,stepNormal(arcDraft.number,selectedMeasure?.meter,connectionNormal,e.key==='ArrowUp'?'up':'down'));return;}
+  if(normalFieldVisible&&(e.key==='ArrowUp'||e.key==='ArrowDown')){e.preventDefault();changeConnection(arcDraft.number,stepNormal(arcDraft.number,connectionMeter,connectionNormal,e.key==='ArrowUp'?'up':'down'));return;}
   if(dirs[e.key]){e.preventDefault();moveArc(dirs[e.key]);return;}
   if(['Enter','Escape','Delete','Backspace'].includes(e.key)){e.preventDefault();if(e.key==='Enter')confirmArc();else if(e.key==='Escape')cancelArc();else deleteArc();return;}
   // 数字键直接选连音数：2–9 为几连音，1 回到普通连接。
@@ -90,14 +90,19 @@ const cropImage=imgs.current[current.page],box=editingCropRect(current.crop,crop
 const allMeasures=measures(doc),offsets=[];let count=0;doc.rows.forEach(r=>{offsets.push(count);count+=r.notes.length});
 const selectedMeasure=allMeasures.find(m=>m.noteIds.includes(note?.id)),meterMark=doc.music.meterChanges?.find(c=>c.noteId===selectedMeasure?.startNoteId),selectedConnection=arcDraft||currentArcs()[0];
 const connectionNumber=selectedConnection?.number??0;
+// 编辑时光标已在终点，连音的默认比例和可选值仍取起点所在小节。
+const connectionMeter=selectedConnection?(metersByNote(allMeasures).get(selectedConnection.fromNoteId)??doc.meter):doc.meter;
+const connectionNotes=doc.rows.flatMap(r=>r.notes),connectionStart=connectionNotes.find(n=>n.id===selectedConnection?.fromNoteId),connectionEnd=connectionNotes.find(n=>n.id===selectedConnection?.toNoteId);
+const ordinaryAllowed=arcEndpointAllowed(connectionStart)&&arcEndpointAllowed(connectionEnd);
+const arcReady=!!arcDraft&&!arcDraft.untyped&&arcEndpointAllowed(connectionStart,connectionNumber)&&arcEndpointAllowed(connectionEnd,connectionNumber);
 // 占几个同类音：显式值优先，其次推导值，最后按常见写法兜底——永远给出一个合法值，不留给引擎判错。
-const connectionNormal=connectionNumber?(selectedConnection?.normal??inferredNormal(connectionNumber,selectedMeasure?.meter)??defaultNormal(connectionNumber,selectedMeasure?.meter)):null;
+const connectionNormal=connectionNumber?(selectedConnection?.normal??defaultNormal(connectionNumber,connectionMeter)):null;
 const normalUnknown=connectionNumber&&!connectionNormal;
-const normalUnusual=Boolean(connectionNumber&&connectionNormal)&&!normalOptions(connectionNumber,selectedMeasure?.meter).includes(connectionNormal);
+const normalUnusual=Boolean(connectionNumber&&connectionNormal)&&!normalOptions(connectionNumber,connectionMeter).includes(connectionNormal);
 // 只要是连音就始终显示「占几个同类音的时长」：默认值已经合法，↑↓ 可在合法候选内改。
 const normalFieldVisible=Boolean(connectionNumber);
 // 草稿的 number 先落地（未确认时也记着"第几连音"），数字键、按钮、↑↓ 都改它。
-const changeConnection=(number,normal=null)=>{const value={...selectedConnection,number:number||null,normal:number?(normal??defaultNormal(number,selectedMeasure?.meter)):null};if(arcDraft)setArcDraft(value);else commit(putArc(doc,value))};
+const changeConnection=(number,normal=null)=>{if(!number&&!ordinaryAllowed){setToast('普通连接的两端须是发声音符');return;}const value={...selectedConnection,untyped:false,number:number||null,normal:number?(normal??defaultNormal(number,connectionMeter)):null};if(arcDraft)setArcDraft(value);else commit(putArc(doc,value))};
 const arcLocation=id=>{const p=locateNote(doc,id);return p?'第 '+(doc.rows[p.row].page+1)+' 页 · 第 '+(doc.rows[p.row].line+1)+' 行 · 第 '+(p.note+1)+' 音':'待确认';};
 const beamGroups=beatPositions(doc,allMeasures);
 const statusLabels={valid:'满拍',pickup:'弱起',under:'欠拍',over:'超拍',incomplete:'待标注'};
@@ -118,11 +123,11 @@ return <div className="app">
 {!overview&&<>
 <section className={'editing-controls '+(arcDraft?'connection-mode':'note-mode')} aria-label={arcDraft?'连接设置':'音符设置'}>
 {arcDraft?<div className="connection-panel" onMouseDown={e=>e.preventDefault()}>
- <div className="arc-edit-controls"><span>起点：{arcLocation(arcDraft.fromNoteId)}　终点：{arcLocation(arcDraft.toNoteId)}</span><button tabIndex={-1} aria-label="确认连接" onClick={confirmArc}>确认连接 <kbd>Enter</kbd></button><button tabIndex={-1} aria-label="取消" onClick={cancelArc}>取消 <kbd>Esc</kbd></button>{arcDraft.id&&<button tabIndex={-1} onClick={deleteArc}>删除连接</button>}</div>
- <div className="connection-number"><span>连接</span><span className="connection-numbers" role="group" aria-label="连音类型">{[0,2,3,4,5,6,7,8,9].map(n=><button key={n} tabIndex={-1} className={connectionNumber===n?'active':''} aria-label={n?n+'连音':'普通连接'} aria-pressed={connectionNumber===n} onClick={()=>changeConnection(n)}>{n||'普通'}<kbd>{n||1}</kbd></button>)}</span></div>
- <div className="connection-ratio">{normalFieldVisible&&<label>占几个同类音的时长<input className="connection-normal" aria-label="连音正常数量" type="number" min="1" max="16" tabIndex={-1} value={connectionNormal??''} onKeyDown={e=>{if(['ArrowUp','ArrowDown','Enter','Escape'].includes(e.key))e.preventDefault()}} onChange={e=>{const n=Number(e.target.value);if(Number.isInteger(n)&&n>=1&&n<=16)changeConnection(connectionNumber,n)}}/><kbd>↑↓</kbd></label>}{normalUnusual&&<span className="connection-hint">当前 {connectionNumber}:{connectionNormal}，已按 n:m 计算</span>}</div>
+ <div className="arc-edit-controls"><span>起点：{arcLocation(arcDraft.fromNoteId)}　终点：{arcLocation(arcDraft.toNoteId)}</span><button tabIndex={-1} aria-label="确认连接" disabled={!arcReady} onClick={confirmArc}>确认连接 <kbd>Enter</kbd></button><button tabIndex={-1} aria-label="取消" onClick={cancelArc}>取消 <kbd>Esc</kbd></button>{arcDraft.id&&<button tabIndex={-1} onClick={deleteArc}>删除连接</button>}</div>
+ <div className="connection-number"><span>连接</span><span className="connection-numbers" role="group" aria-label="连音类型">{[0,2,3,4,5,6,7,8,9].map(n=><button key={n} tabIndex={-1} disabled={!n&&!ordinaryAllowed} className={!arcDraft.untyped&&connectionNumber===n?'active':''} aria-label={n?n+'连音':'普通连接'} aria-pressed={!arcDraft.untyped&&connectionNumber===n} onClick={()=>changeConnection(n)}>{n||'普通'}<kbd>{n||1}</kbd></button>)}</span></div>
+ <div className="connection-ratio">{arcDraft.untyped&&<span className="connection-hint" role="status">端点含休止符，请选择连音类型（2–9）</span>}{normalFieldVisible&&<label>占几个同类音的时长<input className="connection-normal" aria-label="连音正常数量" type="number" min="1" max="16" tabIndex={-1} value={connectionNormal??''} onKeyDown={e=>{if(['ArrowUp','ArrowDown','Enter','Escape'].includes(e.key))e.preventDefault()}} onChange={e=>{const n=Number(e.target.value);if(Number.isInteger(n)&&n>=1&&n<=16)changeConnection(connectionNumber,n)}}/><kbd>↑↓</kbd></label>}{normalUnusual&&<span className="connection-hint">当前 {connectionNumber}:{connectionNormal}，已按 n:m 计算</span>}</div>
 </div>:rowEmpty?<div className="properties empty-row-hint" data-blocked="true"><p>本行没有音符。</p><p className="hint">用「修改本行音符」补上，或用上方「调整裁切」里的「删除本行」移除该行。</p></div>:<div className="properties"><div className="duration-options">{durations.map((d,i)=><button key={d} className={annotation.durationTicks===d?'active':''} aria-pressed={annotation.durationTicks===d} onClick={()=>update(d)}>{names[i]}<kbd>{i+1}</kbd></button>)}</div><div className="flag-options">{[["dotted","附点","Q"],["tieToNext","连接","W"],["measureEnd","此音后结束小节","E"]].map(([a,t,k])=><button key={a} className={(a==='tieToNext'?connectionActive:a==='dotted'?hasDot:annotation[a])?'active':''} aria-pressed={a==='tieToNext'?connectionActive:a==='dotted'?hasDot:annotation[a]} onClick={()=>update(a)}>{t}<kbd>{k}</kbd></button>)}<div className="meter-option"><button className={meterMark?'active':''} aria-pressed={!!meterMark} onClick={()=>update('meterChange')}>变拍 <kbd>D</kbd></button>{meterMark&&<MeterFields key={meterMark.noteId} mark={meterMark} onApply={(meter,onlyMeasure)=>commit(setMeterChange(doc,meterMark.noteId,meter,onlyMeasure))}/>}</div></div><div className="octave-options"><span>八度</span><button disabled={note.degree===0||note.octave>=2} onClick={()=>update('raise')}>升八度 <kbd>R</kbd></button><span>{note.degree===0?'休止符':note.octave===2?'双高音':note.octave===1?'高音':note.octave===-1?'低音':note.octave===-2?'双低音':'中音'}</span><button disabled={note.degree===0||note.octave<=-2} onClick={()=>update('lower')}>降八度 <kbd>F</kbd></button></div></div>}
-{!arcDraft&&!!doc.music.pendingArcs?.length&&<details className="pending-connections"><summary>待确认连接 {doc.music.pendingArcs.length}</summary><div className="pending-list">{doc.music.pendingArcs.map((a,i)=><div key={a.id}><button onClick={()=>{const start=locateNote(doc,a.fromNoteId)||cursor;const notes=doc.rows.flatMap(r=>r.notes),n=doc.rows[start.row]?.notes[start.note],end=notes.slice(notes.indexOf(n)+1).find(n=>n.degree);if(!n?.degree||!end){setToast('请先选择可用的起始音符');return;}selectArc({...a,fromNoteId:n.id,toNoteId:end.id});}}>重设连接 {i+1}</button><button onClick={()=>commit(removeArc(doc,a.id))}>移除待确认项</button></div>)}</div></details>}
+{!arcDraft&&!!doc.music.pendingArcs?.length&&<details className="pending-connections"><summary>待确认连接 {doc.music.pendingArcs.length}</summary><div className="pending-list">{doc.music.pendingArcs.map((a,i)=><div key={a.id}><button onClick={()=>{const draft=pendingArcDraft(doc,a,cursor);if(!draft){setToast('请先选择可用起点。若标记在曲末，请选中它之前的起点再重设');return;}selectArc(draft);}}>重设连接 {i+1}</button><button onClick={()=>commit(removeArc(doc,a.id))}>移除待确认项</button></div>)}</div></details>}
 </section>{saveState!=='已保存到本机'&&<div className="save-error" role="alert">{saveState}</div>}</>}
 </main>
 {toast&&<div className="toast" role="status">{toast}</div>}
