@@ -1,4 +1,6 @@
 import {normalizeMusicDocument} from './musicStructure.js';
+export const isRhythmEvent=note=>Number.isInteger(note?.degree)&&note.degree>=0&&note.degree<=7;
+export const arcEndpointAllowed=(note,number=null)=>isRhythmEvent(note)&&(Boolean(number)||note.degree>0);
 export function canonicalArcs(document,options={}){
  const source=structuredClone(document);
  if(options.key!==undefined)source.key=options.key;
@@ -7,9 +9,26 @@ export function canonicalArcs(document,options={}){
  for(const row of doc.rows)for(const note of row.notes)note.annotation.tieToNext=false;
  return doc;
 }
+// 只在原始文档与本地草稿完成匹配后调用；不改用于匹配的 base，也不写入曲库。
+export function openCorrectionDocument(document,options={}){
+ const doc=canonicalArcs(document,options);
+ const used=new Set(doc.music.arcs.map(arc=>arc.id));
+ const reserved=new Set(doc.music.pendingArcs.map(arc=>arc.id));
+ // 旧版可能在多行生成同一个 run:g1。保留已有唯一 ID 和正式连接，按稳定顺序分配冲突项。
+ doc.music.pendingArcs=doc.music.pendingArcs.map((arc,index)=>{
+  let id=arc.id;
+  if(used.has(id)){
+   let suffix=index+1;
+   do{id=arc.id+':pending:'+suffix++;}while(used.has(id)||reserved.has(id));
+  }
+  used.add(id);
+  return id===arc.id?arc:{...arc,id};
+ });
+ return doc;
+}
 export function putArc(document,arc){
  const next=canonicalArcs(document),notes=next.rows.flatMap(r=>r.notes),a=notes.findIndex(n=>n.id===arc.fromNoteId),b=notes.findIndex(n=>n.id===arc.toNoteId);
- if(a<0||b===a||b<0||(!arc.number&&(!notes[a].degree||!notes[b].degree)))throw Error('请选择两个不同音符');
+ if(a<0||b===a||b<0||!arcEndpointAllowed(notes[a],arc.number)||!arcEndpointAllowed(notes[b],arc.number))throw Error('请选择两个可用的不同端点；普通连接须使用发声音符');
  if(a>b)arc={...arc,fromNoteId:arc.toNoteId,toNoteId:arc.fromNoteId};
  next.structureDiagnostics=(next.structureDiagnostics||[]).filter(d=>!(d.code==='SEAM_RELATION_CHANGED'&&d.fromNoteId===arc.fromNoteId&&d.toNoteId===arc.toNoteId));
  next.music.arcs=next.music.arcs.filter(v=>v.id!==arc.id&&!(v.fromNoteId===arc.fromNoteId&&v.toNoteId===arc.toNoteId));
@@ -19,6 +38,21 @@ export function putArc(document,arc){
 }
 export function removeArc(document,id){const next=canonicalArcs(document);next.music.arcs=next.music.arcs.filter(a=>a.id!==id);next.music.pendingArcs=(next.music.pendingArcs||[]).filter(a=>a.id!==id);return normalizeMusicDocument(next);}
 export function locateNote(doc,id){for(let row=0;row<doc.rows.length;row++){const note=doc.rows[row].notes.findIndex(n=>n.id===id);if(note>=0)return {row,note};}return null;}
+// 一个孤立的连音标记也可能是终点。曲末没有后继时，只采用用户选中的较早端点，不猜范围。
+export function pendingArcDraft(doc,arc,cursor){
+ const notes=doc.rows.flatMap(row=>row.notes);
+ const selected=doc.rows[cursor.row]?.notes[cursor.note];
+ const allowed=note=>arcEndpointAllowed(note,arc.number);
+ const start=notes.find(note=>note.id===arc.fromNoteId)??selected;
+ if(!allowed(start))return null;
+ const index=notes.indexOf(start),following=notes.slice(index+1);
+ const end=following.find(note=>note.id===arc.toNoteId&&allowed(note))??following.find(allowed);
+ if(end)return {...arc,fromNoteId:start.id,toNoteId:end.id};
+ if(arc.number&&!arc.toNoteId&&allowed(selected)&&notes.indexOf(selected)<index){
+  return {...arc,fromNoteId:selected.id,toNoteId:start.id};
+ }
+ return null;
+}
 // Exact unchanged edges and uniquely identifiable interior notes retain identity.
 // Repeated/edited ambiguous content is deliberately not matched by ordinal position.
 export function stableTextMatches(oldNotes,newNotes){

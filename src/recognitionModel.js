@@ -85,15 +85,17 @@ export function convertRows(rawRows,slices,{imageId,songId,page,runId,geometry,m
  const noteOrder=new Map(),rowOfNote=new Map();let sequence=0;
  for(const [index,row] of result.entries())for(const note of row.notes){noteOrder.set(note.id,sequence++);rowOfNote.set(note.id,index);}
  rawRows.forEach((raw,index)=>{for(const arc of raw.arcs){
+  // g1 等组号会逐行重用，待确认项和正式连接都必须带上行 ID。
+  const id=runId+':'+raw.rowId+':'+arc.id;
   const first=arc.start&&mapping.get(arc.start.rowId+':'+arc.start.eventId),second=arc.end&&mapping.get(arc.end.rowId+':'+arc.end.eventId);
   // 该端点是否指向"因读不出而被删掉"的音：这类弧线无法重设（音符已不存在），只丢弃、不记待确认，
   // 否则一条这样的连音组弧线会让整首因"连音组范围待确认"而不能播放。
   const arcDropped=[arc.start,arc.end].some(end=>end&&droppedKeys.has(end.rowId+':'+end.eventId));
   // 端点指不到音符时：普通弧线直接丢弃；带连音数字的弧线记入"待确认连接"让用户重设。
-  if(!first||!second){if(arc.number&&!arcDropped)result[index].recognitionPendingArcs.push({id:runId+':'+arc.id,fromNoteId:first??null,toNoteId:second??null,number:arc.number,reason:'连音组范围待确认'});result[index].recognitionIssues.push(arcDropped?{code:'unknown-arc-dropped',targetId:arc.id}:{code:'clipped-connection',targetId:arc.id});continue;}
+  if(!first||!second){if(arc.number&&!arcDropped)result[index].recognitionPendingArcs.push({id,fromNoteId:first??null,toNoteId:second??null,number:arc.number,reason:'连音组范围待确认'});result[index].recognitionIssues.push(arcDropped?{code:'unknown-arc-dropped',targetId:arc.id}:{code:'clipped-connection',targetId:arc.id});continue;}
   if(first===second){result[index].recognitionIssues.push({code:'degenerate-arc',targetId:arc.id});continue;}
   const [fromNoteId,toNoteId]=noteOrder.get(first)<=noteOrder.get(second)?[first,second]:[second,first];
-  result[rowOfNote.get(fromNoteId)].recognitionArcs.push({id:runId+':'+raw.rowId+':'+arc.id,type:'auto',fromNoteId,toNoteId,number:arc.number??null});
+  result[rowOfNote.get(fromNoteId)].recognitionArcs.push({id,type:'auto',fromNoteId,toNoteId,number:arc.number??null});
  }});
  // 跨行连音标记（写在行末音与下一行首音上的同一字母）：每两条相邻行之间最多只可能有一条跨行连接，
  // "位置"本身已经确定了连的是哪两个音，所以字母不参与配对，只用来核对两端写的是否同一组。
