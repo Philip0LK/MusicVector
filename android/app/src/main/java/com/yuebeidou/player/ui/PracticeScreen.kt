@@ -2,7 +2,6 @@ package com.yuebeidou.player.ui
 
 import android.graphics.BitmapFactory
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,21 +29,27 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
@@ -54,6 +59,7 @@ import com.yuebeidou.player.settings.SettingsRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.first
 import java.io.File
 
 private val SPEED_PRESETS = listOf(0.5, 0.75, 0.9, 1.0, 1.1)
@@ -85,7 +91,7 @@ fun PracticeScreen(
     val listState = rememberLazyListState()
     var showSpeed by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
-    var autoScrolling by remember { mutableStateOf(false) }
+    val notationAreas = remember(manifest) { mutableStateMapOf<Int, NotationArea>() }
     val visibleRows = remember(manifest) { PracticeRules.visibleRows(manifest) }
     val pages = rememberSongImages(manifest, songDir)
     val density = LocalDensity.current
@@ -102,25 +108,51 @@ fun PracticeScreen(
         }
     }
 
-    // 手指挥动即停止自动跟随；点「回到当前音」恢复（与电脑端滚动后停止跟随一致）。
-    LaunchedEffect(listState) {
-        snapshotFlow { listState.isScrollInProgress }.collect { scrolling ->
-            if (scrolling && !autoScrolling) session.follow = false
+    val currentRow = PracticeRules.rowOfNote(manifest, session.cursor)
+    val viewportHeight = listState.layoutInfo.viewportSize.height
+    val browseConnection = remember(listState, session) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput &&
+                    (available.y < 0 && listState.canScrollForward || available.y > 0 && listState.canScrollBackward)
+                ) session.browse()
+                return Offset.Zero
+            }
         }
     }
-    LaunchedEffect(session.revealRow, session.follow) {
-        val row = session.revealRow ?: return@LaunchedEffect
-        if (!session.follow) return@LaunchedEffect
+    // A reveal is either an explicit one-shot request or continuous playback follow.
+    // Direct, cancellable movement avoids queued animations fighting a new gesture.
+    LaunchedEffect(currentRow, session.followingCursor, session.revealToken,
+        session.revealIndex, viewportHeight, notationAreas[currentRow]) {
+        val token = session.revealToken
+        val explicit = session.revealIndex != null
+        if (!explicit && !session.followingCursor) return@LaunchedEffect
+        val row = if (explicit) PracticeRules.rowOfNote(manifest, session.revealIndex!!) else currentRow
         val position = visibleRows.indexOf(row)
         if (position < 0) return@LaunchedEffect
-        autoScrolling = true
-        listState.animateScrollToItem(position)
-        autoScrolling = false
-    }
-
-    val currentRow = PracticeRules.rowOfNote(manifest, session.cursor)
-    val currentRowVisible by remember {
-        derivedStateOf { listState.layoutInfo.visibleItemsInfo.any { visibleRows.getOrNull(it.index) == currentRow } }
+        fun allowed() = if (explicit) session.revealToken == token && session.revealIndex == session.cursor &&
+            PracticeRules.rowOfNote(manifest, session.cursor) == row
+            else session.followingCursor && PracticeRules.rowOfNote(manifest, session.cursor) == row
+        if (!allowed()) return@LaunchedEffect
+        var item = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == position }
+        if (item == null) {
+            listState.scrollToItem(position)
+            withFrameNanos { }
+        }
+        val area = notationAreas[row] ?: snapshotFlow { notationAreas[row] }.first { it != null }!!
+        if (!allowed()) return@LaunchedEffect
+        item = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == position }
+        val info = listState.layoutInfo
+        if (item != null && info.viewportEndOffset > info.viewportStartOffset) {
+            val margin = with(density) { 12.dp.toPx() }
+            val delta = FollowGeometry.scrollDelta(item.offset + area.top, item.offset + area.top + area.height,
+                info.viewportStartOffset + margin, info.viewportEndOffset - margin, explicit)
+            if (kotlin.math.abs(delta) > 1f && allowed()) {
+                // scrollToItem uses a positive offset to move further down within this row.
+                val offset = (info.viewportStartOffset + delta - item.offset).toInt().coerceAtLeast(0)
+                listState.scrollToItem(position, offset)
+            }
+        }
     }
 
     Column(Modifier.fillMaxSize().background(Color(0xFFFCFCFC))) {
@@ -132,12 +164,13 @@ fun PracticeScreen(
             highlightStatus = session.range != null,
             clearRange = session.range != null && !session.selecting,
             onClearRange = { session.clearRange() },
+            onFollowCurrent = if (session.follow) null else session::followCurrent,
             onBack = onBack,
             onSettings = { showSettings = true },
         )
         Box(Modifier.weight(1f).fillMaxWidth()) {
-            LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
-                items(visibleRows.size) { position ->
+            LazyColumn(state = listState, modifier = Modifier.fillMaxSize().nestedScroll(browseConnection)) {
+                items(visibleRows.size, key = { manifest.rows[visibleRows[it]].index }) { position ->
                     val row = manifest.rows[visibleRows[position]]
                     ScoreRowItem(
                         manifest = manifest,
@@ -147,22 +180,11 @@ fun PracticeScreen(
                         activeIndex = if (currentRow == row.index) session.cursor else -1,
                         range = session.range,
                         onNoteTap = { session.tapNote(it) },
-                    )
-                }
-            }
-            if (!session.follow && !currentRowVisible) {
-                Surface(
-                    color = Color(0xFF252725),
-                    shape = MaterialTheme.shapes.small,
-                    modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp),
-                ) {
-                    Text(
-                        "回到当前音",
-                        color = Color.White,
-                        fontSize = 13.sp,
-                        modifier = Modifier
-                            .clickable { session.followCurrent() }
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        follow = session.followingCursor,
+                        revealToken = session.revealToken,
+                        revealIndex = session.revealIndex,
+                        onBrowse = { session.browse() },
+                        onNotationArea = { notationAreas[row.index] = it },
                     )
                 }
             }
@@ -201,6 +223,7 @@ private fun PracticeTopBar(
     highlightStatus: Boolean,
     clearRange: Boolean,
     onClearRange: () -> Unit,
+    onFollowCurrent: (() -> Unit)?,
     onBack: () -> Unit,
     onSettings: () -> Unit,
 ) {
@@ -213,14 +236,25 @@ private fun PracticeTopBar(
                 onClick = onBack,
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
             ) { Text("曲目", fontSize = 13.sp) }
-            Text(title, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = INK)
-            Spacer(Modifier.width(12.dp))
-            Text(keyLabel, fontSize = 13.sp, color = SUBTLE)
-            Spacer(Modifier.width(10.dp))
-            Text(meter, fontSize = 13.sp, color = SUBTLE)
-            Spacer(Modifier.width(14.dp))
-            Text(status, fontSize = 12.sp, color = if (highlightStatus) GOLD else SUBTLE)
-            Spacer(Modifier.weight(1f))
+            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    title, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = INK,
+                    modifier = Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.width(12.dp))
+                Text(keyLabel, fontSize = 13.sp, color = SUBTLE)
+                Spacer(Modifier.width(10.dp))
+                Text(meter, fontSize = 13.sp, color = SUBTLE)
+                Spacer(Modifier.width(14.dp))
+                Text(status, fontSize = 12.sp, color = if (highlightStatus) GOLD else SUBTLE)
+            }
+            // 不覆盖谱面，最后一行超宽小节的右箭头也能一直点到。
+            if (onFollowCurrent != null) {
+                TextButton(
+                    onClick = onFollowCurrent,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                ) { Text("回到当前音", fontSize = 13.sp) }
+            }
             if (clearRange) {
                 // 「取消选段」放在顶栏：底栏按钮位置不随有无选段变化，播放键永远在同一处。
                 TextButton(

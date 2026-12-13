@@ -6,8 +6,11 @@ import com.yuebeidou.player.audio.PianoPlayer
 import com.yuebeidou.player.model.ManifestParser
 import com.yuebeidou.player.settings.SettingsRepository
 import com.yuebeidou.player.storage.SongStore
+import com.yuebeidou.player.ui.PracticeRules
+import com.yuebeidou.player.ui.PracticeSession
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -45,6 +48,36 @@ class RuntimeSmokeTest {
         player.prepare(listOf(60, 64, 67), 3.0) {}
         assertTrue("采样记账不完整：${player.loadError}", player.sampleCount + player.failedSamples.size <= 3)
         player.dispose()
+    }
+
+    @Test
+    fun `试听跨行延音时跟随续音，但手动浏览仍可接管`() {
+        val fixture = Fixtures.synthetic()
+        // 前两个音是延音，把换行点放在这两个音之间。
+        val manifest = fixture.copy(rows = listOf(
+            fixture.rows[0].copy(noteCount = 1),
+            fixture.rows[1].copy(startNoteIndex = 1, noteCount = fixture.notes.size - 1),
+        ))
+        val player = PianoPlayer(context)
+        val session = PracticeSession(manifest, player, SettingsRepository(context))
+        try {
+            session.audition(0)
+            assertEquals(0, session.revealIndex)
+            val continuation = PracticeRules.auditionEnd(manifest, 0, null)
+            session.setCursor(continuation, true) // 与音频回调推进光标一致，不依赖真机解码。
+            assertEquals(1, PracticeRules.rowOfNote(manifest, session.cursor))
+            assertNull(session.revealIndex)
+            assertTrue(session.followingCursor)
+            session.browse()
+            assertFalse(session.followingCursor)
+            session.followCurrent()
+            assertTrue(session.followingCursor)
+            session.pause()
+            assertFalse(session.followingCursor)
+        } finally {
+            session.dispose()
+            player.dispose()
+        }
     }
 
     @Test
