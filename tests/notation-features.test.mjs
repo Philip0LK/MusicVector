@@ -1,5 +1,7 @@
 import test from 'node:test';import assert from 'node:assert/strict';
-import {putArc,removeArc,setMeterChange,pendingArcDraft} from '../src/lib/arcEditing.js';
+import {compactDocument} from '../src/correction/draftStore.js';
+import {reconcileCropDraft} from '../src/cropGeometry.js';
+import {openCorrectionDocument,putArc,removeArc,setMeterChange,pendingArcDraft} from '../src/lib/arcEditing.js';
 import {buildHandoffManifest} from '../src/handoffManifest.js';
 import {normalizeMusicDocument} from '../src/lib/musicStructure.js';
 import {decodeCompactRows} from '../src/compactNotation.js';
@@ -7,7 +9,7 @@ import {convertRows} from '../src/recognitionModel.js';
 import {flatten,rhythmOf,playbackPlan} from '../src/training.js';
 const fixture=()=>({meter:{beats:4,beatUnit:4},rows:[0,1,2].map(r=>({page:0,line:r,id:'r'+r,notes:[0,1,2,3].map(i=>({id:`n${r}${i}`,degree:i===1?0:3,octave:0,annotation:{durationTicks:12,measureEnd:i===3}}))})),music:{arcs:[]}});
 const plan=d=>playbackPlan(flatten(d),rhythmOf(d),0,null,80);
-import {defaultNormal,normalOptions,stepNormal} from '../src/lib/notationFeatures.js';
+import {defaultNormal,normalOptions,stepNormal,metersByNote} from '../src/lib/notationFeatures.js';
 const simpleMeter={beats:4,beatUnit:4},compoundMeter={beats:6,beatUnit:8};
 test('连音默认「占几个同类音」都有合法值，候选只含合法比例',()=>{
  for(const [actual,expected] of [[2,2],[3,2],[4,3],[5,4],[6,4],[7,4],[8,4],[9,8]])assert.equal(defaultNormal(actual,simpleMeter),expected,`${actual}连音默认值`);
@@ -90,4 +92,79 @@ test('曲末休止符只有一个标记：可以选中前面的音符重设，�
  const forward=pendingArcDraft(leading,leading.music.pendingArcs[0],{row:0,note:2});
  assert.equal(forward.fromNoteId,leading.rows[0].notes[0].id);
  assert.equal(forward.toNoteId,leading.rows[0].notes[1].id);
+});
+
+test('临时变拍作用于整小节，连音默认比例、回车确认与导出均使用起点拍号',()=>{
+ const data=recognized(Array(5).fill('1. 0/(1) 3/(1) |'),2);
+ const changes=[
+  {noteId:data.rows[0].notes[0].id,meter:compoundMeter,onlyMeasure:true},
+  {noteId:data.rows[2].notes[0].id,meter:compoundMeter,onlyMeasure:false},
+  {noteId:data.rows[3].notes[0].id,meter:simpleMeter,onlyMeasure:true}
+ ];
+ const expected=[36,18,18, 36,12,12, 36,18,18, 36,12,12, 36,18,18];
+ // 同一输入覆盖首次识别的行内小节线和已保存的显式小节。
+ for(const measures of [[],data.music.measures]){
+  const doc=normalizeMusicDocument({...data,music:{...data.music,measures,meterChanges:changes}});
+  assert.deepEqual(doc.music.measures.map(m=>m.meter.beats),[6,4,6,4,6]);
+  assert.equal(doc.music.measures[0].status,'valid');
+  assert.deepEqual(doc.music.tuplets.map(t=>t.normal),[3,2,3,2,3]);
+  const arc=doc.music.arcs[0];
+  const meter=metersByNote(doc.music.measures).get(arc.fromNoteId);
+  const confirmed=putArc(doc,{...arc,normal:defaultNormal(arc.number,meter)});
+  for(const current of [doc,confirmed,normalizeMusicDocument(JSON.parse(JSON.stringify(confirmed)))]){
+   assert.deepEqual(plan(current).steps.map(s=>s.durationTicks),expected);
+   assert.deepEqual(buildHandoffManifest({document:current}).notes.map(n=>n.durationTicks),expected.map(String));
+  }
+  const explicit=putArc(doc,{...arc,normal:2});
+  assert.deepEqual(plan(explicit).steps.slice(0,3).map(s=>s.durationTicks),[36,12,12]);
+ }
+});
+
+test('跨小节连音的默认值、选项与方向键均跟随起点，不跟随终点',()=>{
+ const data=recognized(['1. 0/(1) | 3/(1) 4/ |'],2);
+ const doc=setMeterChange(data,data.rows[0].notes[0].id,compoundMeter,true);
+ const arc=doc.music.arcs[0],meters=metersByNote(doc.music.measures);
+ const start=meters.get(arc.fromNoteId);
+ assert.deepEqual(start,compoundMeter);
+ assert.deepEqual(meters.get(arc.toNoteId),simpleMeter);
+ assert.deepEqual(normalOptions(2,start),[3]);
+ assert.equal(stepNormal(2,start,3,'down'),3);
+ assert.equal(doc.music.tuplets[0].normal,defaultNormal(2,start));
+ assert.deepEqual(plan(doc).steps.map(s=>s.durationTicks),[36,18,18,12]);
+});
+
+test('旧曲库与草稿先按原 base 匹配，再隔离同 ID 的待确认连接，重开后不变',()=>{
+ const original=recognized(['3/(1) 4/ 5/','0/(1) 4/ 6/']);
+ for(const arc of original.music.pendingArcs)arc.id='run:g1';
+ const incoming=compactDocument(original);
+ const saved={base:JSON.stringify(incoming),document:structuredClone(incoming),cursor:{row:1,note:1}};
+ saved.document.rows[1].notes[1].degree=7;
+ const before=structuredClone({original,incoming,saved});
+ const matched=reconcileCropDraft(saved,incoming);
+ assert.ok(matched);
+ const doc=openCorrectionDocument(matched.document);
+ assert.equal(doc.rows[1].notes[1].degree,7);
+ const [first,second]=doc.music.pendingArcs;
+ assert.notEqual(first.id,second.id);
+ assert.deepEqual(openCorrectionDocument(incoming).music.pendingArcs,doc.music.pendingArcs);
+ assert.deepEqual(openCorrectionDocument(JSON.parse(JSON.stringify(doc))).music.pendingArcs,doc.music.pendingArcs);
+ for(const partial of [putArc(doc,{...second,toNoteId:doc.rows[1].notes[2].id}),removeArc(doc,first.id)]){
+  const reopened=openCorrectionDocument(JSON.parse(JSON.stringify(partial)));
+  assert.deepEqual(reopened.music.pendingArcs,partial.music.arcs.length?[first]:[second]);
+  assert.throws(()=>plan(reopened),/连音组范围待确认/);
+  assert.throws(()=>buildHandoffManifest({document:reopened}),/连音组范围待确认/);
+ }
+ assert.deepEqual({original,incoming,saved},before);
+});
+
+test('旧待确认 ID 修复不占用其他唯一 ID 或已确认连接 ID',()=>{
+ const doc=recognized(['3/(1) 4/ 5/','0/(1) 4/ 6/','2/(1) 3/ 4/','1/(1) 2/ 3/(1)'],3);
+ const [a,b,c]=doc.music.pendingArcs;
+ a.id=b.id='run:g1';
+ c.id='run:g1:pending:2';
+ doc.music.arcs[0].id='run:g1:pending:3';
+ const opened=openCorrectionDocument(doc);
+ assert.equal(opened.music.arcs[0].id,'run:g1:pending:3');
+ assert.equal(opened.music.pendingArcs[2].id,c.id);
+ assert.equal(new Set([...opened.music.arcs,...opened.music.pendingArcs].map(arc=>arc.id)).size,4);
 });

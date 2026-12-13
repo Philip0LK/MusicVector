@@ -9,6 +9,23 @@ export function canonicalArcs(document,options={}){
  for(const row of doc.rows)for(const note of row.notes)note.annotation.tieToNext=false;
  return doc;
 }
+// 只在原始文档与本地草稿完成匹配后调用；不改用于匹配的 base，也不写入曲库。
+export function openCorrectionDocument(document,options={}){
+ const doc=canonicalArcs(document,options);
+ const used=new Set(doc.music.arcs.map(arc=>arc.id));
+ const reserved=new Set(doc.music.pendingArcs.map(arc=>arc.id));
+ // 旧版可能在多行生成同一个 run:g1。保留已有唯一 ID 和正式连接，按稳定顺序分配冲突项。
+ doc.music.pendingArcs=doc.music.pendingArcs.map((arc,index)=>{
+  let id=arc.id;
+  if(used.has(id)){
+   let suffix=index+1;
+   do{id=arc.id+':pending:'+suffix++;}while(used.has(id)||reserved.has(id));
+  }
+  used.add(id);
+  return id===arc.id?arc:{...arc,id};
+ });
+ return doc;
+}
 export function putArc(document,arc){
  const next=canonicalArcs(document),notes=next.rows.flatMap(r=>r.notes),a=notes.findIndex(n=>n.id===arc.fromNoteId),b=notes.findIndex(n=>n.id===arc.toNoteId);
  if(a<0||b===a||b<0||!arcEndpointAllowed(notes[a],arc.number)||!arcEndpointAllowed(notes[b],arc.number))throw Error('请选择两个可用的不同端点；普通连接须使用发声音符');

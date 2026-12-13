@@ -1,8 +1,8 @@
 import {annotationDots} from '../lib/musicStructure.js';
 import {cropPolygonStyle,editingCropRect,adjustCropEdge} from '../cropGeometry.js';
-import {inferredNormal,normalOptions,defaultNormal,stepNormal} from '../lib/notationFeatures.js';
+import {metersByNote,normalOptions,defaultNormal,stepNormal} from '../lib/notationFeatures.js';
 import {compactDocument,readDraft,writeDraft} from './draftStore.js';
-import {canonicalArcs,putArc,removeArc,locateNote,setMeterChange,isRhythmEvent,arcEndpointAllowed,pendingArcDraft} from '../lib/arcEditing.js';
+import {openCorrectionDocument,putArc,removeArc,locateNote,setMeterChange,isRhythmEvent,arcEndpointAllowed,pendingArcDraft} from '../lib/arcEditing.js';
 import React,{useState,useEffect,useRef,useLayoutEffect} from 'react';
 import {createDocument,move,edit,replaceText,measures,label,durations,names,fractions,deleteRow} from './model.js';
 import {EngravedRow} from './EngravedRow.jsx';
@@ -36,7 +36,7 @@ useLayoutEffect(()=>{
 },[modal]);
 const editor=useRef(),source=useRef(),imgs=useRef([]),rowsArea=useRef(),overviewRows=useRef([]),cooldown=useRef(0),wheelDelta=useRef(0);
 const [song,setSong]=useState(null);
-useEffect(()=>{const receive=async e=>{if(e.origin!==location.origin||e.source!==parent)return;if(e.data?.type==='correction-init'){const value=e.data;setSong(value.song);setInitial(compactDocument(value.document));let saved;try{saved=await readDraft(value.song.id,value.document)}catch{setSaveState('无法读取本地编辑草稿，请检查数据目录')}setDoc(canonicalArcs(saved?.document||compactDocument(value.document),{key:value.song.key,octave:value.song.octave,bpm:value.song.bpm}));setCursor(saved?.cursor||value.cursor||{row:0,note:0})}if(e.data?.type==='correction-error')setSaveState(e.data.message)};window.addEventListener('message',receive);parent.postMessage({type:'correction-ready'},location.origin);return()=>window.removeEventListener('message',receive)},[]);
+useEffect(()=>{const receive=async e=>{if(e.origin!==location.origin||e.source!==parent)return;if(e.data?.type==='correction-init'){const value=e.data;setSong(value.song);setInitial(compactDocument(value.document));let saved;try{saved=await readDraft(value.song.id,value.document)}catch{setSaveState('无法读取本地编辑草稿，请检查数据目录')}setDoc(openCorrectionDocument(saved?.document||compactDocument(value.document),{key:value.song.key,octave:value.song.octave,bpm:value.song.bpm}));setCursor(saved?.cursor||value.cursor||{row:0,note:0})}if(e.data?.type==='correction-error')setSaveState(e.data.message)};window.addEventListener('message',receive);parent.postMessage({type:'correction-ready'},location.origin);return()=>window.removeEventListener('message',receive)},[]);
 useEffect(()=>{if(!doc||!song)return;let active=true;const timer=setTimeout(()=>{draftQueue.current=draftQueue.current.catch(()=>{}).then(()=>writeDraft(song.id,initial,doc,arcDraft?arcReturn.current:cursor));draftQueue.current.then(()=>{if(active)setSaveState('已保存到本机')},()=>{if(active)setSaveState('编辑草稿保存失败，请检查数据目录后重试')});},200);return()=>{active=false;clearTimeout(timer)}},[doc,cursor,song,initial,Boolean(arcDraft)]);
 const finish=()=>{if(arcDraft)return;const finalDoc=doc;setSaveState('正在保存…');parent.postMessage({type:'correction-save',document:finalDoc,cursor},location.origin)};
 useEffect(()=>{if(toast){const id=setTimeout(()=>setToast(''),3500);return()=>clearTimeout(id)}},[toast]);
@@ -73,7 +73,7 @@ const keys=e=>{if(modal||e.altKey||e.isComposing)return;
  const dirs={ArrowUp:'up',ArrowDown:'down',ArrowLeft:'left',ArrowRight:'right'};
  if(arcDraft){
   // 占几个同类音的时长可见时，上下键改为调这个值（其余方向键仍移动连接终点）。
-  if(normalFieldVisible&&(e.key==='ArrowUp'||e.key==='ArrowDown')){e.preventDefault();changeConnection(arcDraft.number,stepNormal(arcDraft.number,selectedMeasure?.meter,connectionNormal,e.key==='ArrowUp'?'up':'down'));return;}
+  if(normalFieldVisible&&(e.key==='ArrowUp'||e.key==='ArrowDown')){e.preventDefault();changeConnection(arcDraft.number,stepNormal(arcDraft.number,connectionMeter,connectionNormal,e.key==='ArrowUp'?'up':'down'));return;}
   if(dirs[e.key]){e.preventDefault();moveArc(dirs[e.key]);return;}
   if(['Enter','Escape','Delete','Backspace'].includes(e.key)){e.preventDefault();if(e.key==='Enter')confirmArc();else if(e.key==='Escape')cancelArc();else deleteArc();return;}
   // 数字键直接选连音数：2–9 为几连音，1 回到普通连接。
@@ -90,17 +90,19 @@ const cropImage=imgs.current[current.page],box=editingCropRect(current.crop,crop
 const allMeasures=measures(doc),offsets=[];let count=0;doc.rows.forEach(r=>{offsets.push(count);count+=r.notes.length});
 const selectedMeasure=allMeasures.find(m=>m.noteIds.includes(note?.id)),meterMark=doc.music.meterChanges?.find(c=>c.noteId===selectedMeasure?.startNoteId),selectedConnection=arcDraft||currentArcs()[0];
 const connectionNumber=selectedConnection?.number??0;
+// 编辑时光标已在终点，连音的默认比例和可选值仍取起点所在小节。
+const connectionMeter=selectedConnection?(metersByNote(allMeasures).get(selectedConnection.fromNoteId)??doc.meter):doc.meter;
 const connectionNotes=doc.rows.flatMap(r=>r.notes),connectionStart=connectionNotes.find(n=>n.id===selectedConnection?.fromNoteId),connectionEnd=connectionNotes.find(n=>n.id===selectedConnection?.toNoteId);
 const ordinaryAllowed=arcEndpointAllowed(connectionStart)&&arcEndpointAllowed(connectionEnd);
 const arcReady=!!arcDraft&&!arcDraft.untyped&&arcEndpointAllowed(connectionStart,connectionNumber)&&arcEndpointAllowed(connectionEnd,connectionNumber);
 // 占几个同类音：显式值优先，其次推导值，最后按常见写法兜底——永远给出一个合法值，不留给引擎判错。
-const connectionNormal=connectionNumber?(selectedConnection?.normal??inferredNormal(connectionNumber,selectedMeasure?.meter)??defaultNormal(connectionNumber,selectedMeasure?.meter)):null;
+const connectionNormal=connectionNumber?(selectedConnection?.normal??defaultNormal(connectionNumber,connectionMeter)):null;
 const normalUnknown=connectionNumber&&!connectionNormal;
-const normalUnusual=Boolean(connectionNumber&&connectionNormal)&&!normalOptions(connectionNumber,selectedMeasure?.meter).includes(connectionNormal);
+const normalUnusual=Boolean(connectionNumber&&connectionNormal)&&!normalOptions(connectionNumber,connectionMeter).includes(connectionNormal);
 // 只要是连音就始终显示「占几个同类音的时长」：默认值已经合法，↑↓ 可在合法候选内改。
 const normalFieldVisible=Boolean(connectionNumber);
 // 草稿的 number 先落地（未确认时也记着"第几连音"），数字键、按钮、↑↓ 都改它。
-const changeConnection=(number,normal=null)=>{if(!number&&!ordinaryAllowed){setToast('普通连接的两端须是发声音符');return;}const value={...selectedConnection,untyped:false,number:number||null,normal:number?(normal??defaultNormal(number,selectedMeasure?.meter)):null};if(arcDraft)setArcDraft(value);else commit(putArc(doc,value))};
+const changeConnection=(number,normal=null)=>{if(!number&&!ordinaryAllowed){setToast('普通连接的两端须是发声音符');return;}const value={...selectedConnection,untyped:false,number:number||null,normal:number?(normal??defaultNormal(number,connectionMeter)):null};if(arcDraft)setArcDraft(value);else commit(putArc(doc,value))};
 const arcLocation=id=>{const p=locateNote(doc,id);return p?'第 '+(doc.rows[p.row].page+1)+' 页 · 第 '+(doc.rows[p.row].line+1)+' 行 · 第 '+(p.note+1)+' 音':'待确认';};
 const beamGroups=beatPositions(doc,allMeasures);
 const statusLabels={valid:'满拍',pickup:'弱起',under:'欠拍',over:'超拍',incomplete:'待标注'};

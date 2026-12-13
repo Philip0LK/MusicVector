@@ -284,9 +284,12 @@ export function buildMusicStructure(entries, sourceMusic, config = {}) {
     }
   });
 
-  const tupletsResult = normalizeTuplets({...source,tuplets:connectionTuplets(source,entries,meter)}, entries, diagnostics);
+  // 先确定小节成员与生效拍号，再算连音比例与实际时值。小节边界不依赖时值。
+  const measurePlan = planMeasures(source, entries, idToIndex, meter, diagnostics);
+  const groups = connectionTuplets(source, entries, meter, measurePlan);
+  const tupletsResult = normalizeTuplets({ ...source, tuplets: groups }, entries, diagnostics);
   const resolvedEntries = resolveTupletMembership(entries, tupletsResult, diagnostics);
-  const measures = normalizeMeasures(source, resolvedEntries, meter, pickup, tupletsResult.byId, diagnostics);
+  const measures = normalizeMeasures(measurePlan, resolvedEntries, pickup, tupletsResult.byId, diagnostics);
   const pitchContexts = normalizePitchContexts(source, resolvedEntries, config, diagnostics);
   const explicitPitchContexts = Array.isArray(source.pitchContexts)
     ? source.pitchContexts.some((context) => context && typeof context === "object" && context.explicit !== false)
@@ -620,21 +623,18 @@ function resolvePitches(entries, measures, contexts, semantics, config, diagnost
   });
 }
 
-function normalizeMeasures(source, entries, defaultMeter, defaultPickup, tupletsById, diagnostics) {
-  const rawMeasures = Array.isArray(source.measures) ? source.measures : [];
-  const idToIndex = new Map(entries.map((entry, index) => [entry.id, index]));
-  let measures = rawMeasures.length
-    ? rawMeasures.map((raw, index) => normalizeMeasure(raw, entries, idToIndex, defaultMeter, defaultPickup, tupletsById, diagnostics, index))
-    : deriveLegacyMeasures(entries, defaultMeter, defaultPickup, tupletsById, diagnostics);
-  if (Array.isArray(source.meterChanges)) {
-    let activeMeter=defaultMeter;
-    const changes=source.meterChanges;
-    for(const change of changes)if(!measures.some(m=>m.startNoteId===change.noteId))diagnostics.push(makeDiagnostic('METER_LOCATION_MISSING','变拍位置需要重新确认',{noteId:change.noteId}));
-    measures=measures.map((m,index)=>{
-      const change=changes.find(c=>c.noteId===m.startNoteId);
-      if(change&&!change.onlyMeasure)activeMeter=change.meter;
-      return {...normalizeMeasure({...m,meter:change?.meter||activeMeter,expectedIsExplicit:false},entries,idToIndex,defaultMeter,defaultPickup,tupletsById,diagnostics,index),meterChange:Boolean(change)};
-    });
+function planMeasures(source, entries, idToIndex, defaultMeter, diagnostics) {
+  const rawMeasures = Array.isArray(source.measures) && source.measures.length
+    ? source.measures
+    : deriveLegacyMeasures(entries);
+  const measures = rawMeasures.map((raw, index) => measureMembership(raw, entries, idToIndex, index));
+  const changes = Array.isArray(source.meterChanges) ? new Map() : null;
+  if (changes) {
+    const starts = new Set(measures.map((measure) => measure.startNoteId));
+    for (const change of source.meterChanges) {
+      if (!starts.has(change.noteId)) diagnostics.push(makeDiagnostic("METER_LOCATION_MISSING", "变拍位置需要重新确认", { noteId: change.noteId }));
+      if (!changes.has(change.noteId)) changes.set(change.noteId, change);
+    }
   }
   const usedIds = new Set();
   measures.forEach((measure, index) => {
@@ -650,7 +650,17 @@ function normalizeMeasures(source, entries, defaultMeter, defaultPickup, tuplets
     if (leftIndex !== rightIndex) return leftIndex - rightIndex;
     return left.originalIndex - right.originalIndex;
   });
+  let activeMeter = defaultMeter;
   measures.forEach((measure, index) => {
+    // 有变拍表时，旧小节里的 meter 是派生缓存。仅此小节的覆盖不改变后续继承值。
+    if (changes) {
+      const change = changes.get(measure.startNoteId);
+      measure.meter = change ? normalizeMeter(change.meter, defaultMeter) : activeMeter;
+      measure.meterChange = Boolean(change);
+      if (change && !change.onlyMeasure) activeMeter = measure.meter;
+    } else {
+      measure.meter = normalizeMeter(measure.source.meter, defaultMeter);
+    }
     measure.index = index;
     if (Number.isInteger(measure.startIndex) && Number.isInteger(measure.endIndex)) {
       if (index > 0 && Number.isInteger(measures[index - 1]?.endIndex) && measure.startIndex <= measures[index - 1].endIndex) {
@@ -658,6 +668,11 @@ function normalizeMeasures(source, entries, defaultMeter, defaultPickup, tuplets
       }
     }
   });
+  return measures;
+}
+
+function normalizeMeasures(plan, entries, defaultPickup, tupletsById, diagnostics) {
+  const measures = plan.map((measure) => normalizeMeasure(measure, entries, defaultPickup, tupletsById, diagnostics));
   let startTicks = R.ZERO;
   measures.forEach((measure) => {
     measure.startTicks = R.toNumber(startTicks);
@@ -667,7 +682,7 @@ function normalizeMeasures(source, entries, defaultMeter, defaultPickup, tuplets
   return measures;
 }
 
-function normalizeMeasure(raw, entries, idToIndex, defaultMeter, defaultPickup, tupletsById, diagnostics, originalIndex) {
+function measureMembership(raw, entries, idToIndex, originalIndex) {
   const source = raw && typeof raw === "object" ? raw : {};
   const explicitNoteIds = Array.isArray(source.noteIds) ? source.noteIds.map(String) : [];
   const explicitStart = source.startNoteId ? String(source.startNoteId) : null;
@@ -692,12 +707,19 @@ function normalizeMeasure(raw, entries, idToIndex, defaultMeter, defaultPickup, 
   const startIndex = startBoundaryExists && memberIndexes.length ? Math.min(...memberIndexes) : null;
   const endIndex = endBoundaryExists && memberIndexes.length ? Math.max(...memberIndexes) : null;
   const id = String(source.id || `measure:${explicitStart || explicitNoteIds[0] || entries[originalIndex]?.id || originalIndex + 1}`);
-  const meter = normalizeMeter(source.meter ?? defaultMeter, normalizeMeter(defaultMeter));
+  return { source, id, noteIds: uniqueNoteIds, memberIndexes, missingNoteIds, startIndex, endIndex,
+    startNoteId: explicitStart || uniqueNoteIds[0] || null,
+    endNoteId: explicitEnd || uniqueNoteIds.at(-1) || null,
+    originalIndex };
+}
+
+function normalizeMeasure(measure, entries, defaultPickup, tupletsById, diagnostics) {
+  const { source, id, noteIds: uniqueNoteIds, memberIndexes, missingNoteIds, startIndex, endIndex, originalIndex, meter } = measure;
   // 第 1 小节的 pickup 恒等于歌曲级取值：结构层里固化的旧值不再覆盖它，
   // 其余小节的 pickup 仍按各自存储的显式值保留（拆分/合并时会写 false）。
   const pickup = originalIndex === 0 ? defaultPickup : Boolean(source.pickup);
   const explicitExpected = positiveNumber(source.expectedTicks ?? source.expected ?? source.expectedLengthTicks);
-  const expectedIsExplicit = source.expectedIsExplicit ?? (explicitExpected !== null);
+  const expectedIsExplicit = measure.meterChange === undefined && (source.expectedIsExplicit ?? (explicitExpected !== null));
   const expected = !expectedIsExplicit || explicitExpected === null ? meterTicks(meter) : R.fractionFromNumber(explicitExpected);
   let actual = R.ZERO;
   let hasMissingDuration = missingNoteIds.length > 0;
@@ -723,8 +745,8 @@ function normalizeMeasure(raw, entries, idToIndex, defaultMeter, defaultPickup, 
   return {
     id,
     noteIds: uniqueNoteIds,
-    startNoteId: explicitStart || uniqueNoteIds[0] || null,
-    endNoteId: explicitEnd || uniqueNoteIds.at(-1) || null,
+    startNoteId: measure.startNoteId,
+    endNoteId: measure.endNoteId,
     startIndex,
     endIndex,
     noteCount: uniqueNoteIds.length,
@@ -741,36 +763,21 @@ function normalizeMeasure(raw, entries, idToIndex, defaultMeter, defaultPickup, 
     pickup,
     status,
     originalIndex,
+    ...(measure.meterChange === undefined ? {} : { meterChange: measure.meterChange }),
+    index: measure.index,
   };
 }
 
-function deriveLegacyMeasures(entries, meter, pickup, tupletsById, diagnostics) {
-  if (!entries.length) return [];
+function deriveLegacyMeasures(entries) {
   const groups = [];
   let startIndex = 0;
   entries.forEach((entry, index) => {
-    const isEnd = Boolean(entry.annotation?.measureEnd) || index === entries.length - 1;
-    if (!isEnd) return;
+    if (!entry.annotation?.measureEnd && index !== entries.length - 1) return;
     const noteIds = entries.slice(startIndex, index + 1).map((item) => item.id);
-    groups.push({
-      id: `measure:${noteIds[0]}`,
-      noteIds,
-      startNoteId: noteIds[0],
-      endNoteId: noteIds.at(-1),
-      startIndex,
-      endIndex: index,
-      noteCount: noteIds.length,
-      presentCount: noteIds.length,
-      missingNoteIds: [],
-      meter,
-      pickup: groups.length === 0 && pickup,
-      expectedTicks: 0,
-      actualTicks: 0,
-      originalIndex: groups.length,
-    });
+    groups.push({ noteIds });
     startIndex = index + 1;
   });
-  return groups.map((measure, index) => normalizeMeasure(measure, entries, new Map(entries.map((entry, entryIndex) => [entry.id, entryIndex])), meter, pickup, tupletsById, diagnostics, index));
+  return groups;
 }
 
 function normalizeArcs(source, entries, pitches, idToIndex, diagnostics, brokenSeamPairs = new Set()) {
