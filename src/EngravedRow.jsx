@@ -61,8 +61,10 @@ export function EngravedRow({row,offset,allMeasures,active=-1,onSelect,passive=f
  if(stableEditing)arcReserve.current.space=Math.max(arcReserve.current.space,requiredArcSpace,32*scale);
  const arcSpace=stableEditing?arcReserve.current.space:requiredArcSpace;
  const updateArcs=()=>{if(!root.current)return;const rr=root.current.getBoundingClientRect();const anchors=[...root.current.querySelectorAll('.note-anchor')].map(el=>{const r=el.getBoundingClientRect(),v=el.closest('.measure-scroll').getBoundingClientRect();return {x:r.x-rr.x,y:r.y-rr.y,left:v.left-rr.left,right:v.right-rr.left,visible:r.x>=v.left&&r.x<=v.right}});
- const list=connections.flatMap(a=>{const start=a.start===null?null:anchors[a.start],end=a.end===null?null:anchors[a.end];if(a.start!==null&&!start||a.end!==null&&!end)return [];if(start&&end&&!start.visible&&!end.visible&&start.left===end.left)return [];
+ const list=connections.flatMap(a=>{const start=a.start===null?null:anchors[a.start],end=a.end===null?null:anchors[a.end];if(a.start!==null&&!start||a.end!==null&&!end)return [];
  const clamp=p=>Math.max(p.left,Math.min(p.right,p.x));const x1=start?clamp(start):0,x2=end?clamp(end):width,y=(anchors[0]?.y??arcSpace+22*scale)-a.level*6*scale;
+ // An arc can cross the entire viewport even when neither endpoint is visible.
+ if(start&&end&&!start.visible&&!end.visible&&Math.abs(x1-x2)<0.5)return [];
  return [{...a,x1,x2,y,height:(12+a.level*10)*scale}];});setArcs(old=>JSON.stringify(old)===JSON.stringify(list)?old:list)};
  useLayoutEffect(()=>{updateArcs()},[row,width,fontSize,document,arcDraft,arcSpace,active]);
  const selected=segments.find(s=>active>=s.start&&active<s.start+s.notes.length)?.measure;

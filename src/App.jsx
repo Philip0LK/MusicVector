@@ -20,6 +20,8 @@ import {buildRhythmPlaybackPlan} from './lib/rhythmPlayback.js';
 import {normalizeMusicDocument,buildPitchPlan,tieLinksForDocument} from './lib/musicStructure.js';
 
 const EMPTY_IMAGES=[];
+// Tied audition notes advance the same cursor, without changing transport or loop behavior.
+const followsPlaybackCursor=status=>['playing','waiting','loading','audition'].includes(status);
 const Chevrons=({reverse=false})=><img className={'chevrons '+(reverse?'reverse':'')} src="/icons/chevrons-left.svg" alt=""/>;
 export function App(){
  const [doc,setDoc]=useState(null),[error,setError]=useState('');
@@ -86,13 +88,13 @@ function Training({doc:originalDocument}){
   tracking.move(sc,{top:sc.scrollTop+top,left:sc.scrollLeft+left});return true;
  };
  const locateOriginal=(index=latest.current.cursor)=>{if(!revealSource(index,true))pendingSource.current={index,song:activeId,document:doc,version:tracking.version('source')};};
- const followViews=()=>{if(['playing','waiting','loading'].includes(latest.current.status)){reveal(latest.current.cursor);revealSource(latest.current.cursor)}};
+ const followViews=()=>{if(followsPlaybackCursor(latest.current.status)){reveal(latest.current.cursor);revealSource(latest.current.cursor)}};
  useLayoutEffect(()=>{tracking.request()},[cursor,status,sourceClosed,navClosed,loaded,size,tracking.following,doc]);
  useLayoutEffect(()=>{
   const sc=sourceScroll.current;if(sourceClosed||!sc)return;
   if(restoreSource.current!==null){
    if(salonImages.some((_,i)=>!imgs.current[i]?.naturalWidth))return;
-   if(!tracking.canFollow('source')||!['playing','waiting','loading'].includes(latest.current.status))tracking.move(sc,{top:restoreSource.current,left:sourceScrollLeft.current});
+   if(!tracking.canFollow('source')||!followsPlaybackCursor(latest.current.status))tracking.move(sc,{top:restoreSource.current,left:sourceScrollLeft.current});
    restoreSource.current=null;
   }
   const pending=pendingSource.current;if(pending){
