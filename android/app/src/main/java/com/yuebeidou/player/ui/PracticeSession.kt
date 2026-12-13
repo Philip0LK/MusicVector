@@ -81,8 +81,9 @@ class PracticeSession(
         get() = status == Status.Playing || status == Status.Waiting ||
             status == Status.Loading || status == Status.Audition
 
-    val isAutoPlaying: Boolean
-        get() = status == Status.Playing || status == Status.Waiting || status == Status.Loading
+    // 试听延音时，续音也会推进光标，可能要换行或横向移动到下一音。
+    val followingCursor: Boolean
+        get() = follow && isActive
 
     fun browse() {
         follow = false

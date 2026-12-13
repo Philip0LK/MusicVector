@@ -106,7 +106,11 @@ function Training({doc:originalDocument}){
   if(doc.rows.some(r=>r.recognitionBlocked&&r.notes.length)){message('存在未确认的音符，请先修正乐谱');return;}
   if(incompleteScore){message('部分图片尚无可训练乐谱，请先完成识别和校对');return;}
   try{const plan=playbackPlan(notes,rhythm,start,r,t);const blocking=plan.diagnostics.find(item=>item.severity==='error');if(blocking){message(blocking.message);return;}if(plan.missingIndexes.length){message('选段中有未标注时值');return;}
-   if(restart){tracking.resume('score');tracking.resume('source')}
+   if(restart){
+    // A page-only target must return to the page start even when its key hasn't changed.
+    sourceKey.current=null;
+    tracking.resume('score');tracking.resume('source');
+   }
    setSelecting(false);setAnchor(null);setCursor(plan.startIndex);setStatus('loading');
    await player.current.play(plan,notes,{midiForStep:index=>pitchPlan[index]?.midi??null,onReady:()=>{if(live.current)setStatus('playing')},onNote:i=>{if(!live.current)return;setCursor(i,true)},onDone:()=>{if(!live.current)return;if(r){setStatus('waiting');const g=player.current.generation;player.current.later(()=>{player.current.stats.loops++;void play(r.startIndex,r,latest.current.tempo)},1000,g)}else{tracking.cancel();setStatus('ended')}}});}catch(e){if(live.current){tracking.cancel();setStatus('paused');message(e.message)}}
   }
@@ -173,7 +177,7 @@ function Training({doc:originalDocument}){
   return {key:pageOnly?'page:'+r.page:r.id,pageOnly,pageRect:b,rect:{top,bottom:top+height,left:b.left+b.width*c.x,right:b.left+b.width*(c.x+c.width),height}};
  };
  const scoreTarget=(index=latest.current.cursor)=>{
-  const el=main.current?.querySelector(`.engraved-note[data-global-index="${index}"]`);if(!el)return null;
+  const el=main.current?.querySelector(`.engraved-note[data-global-index="${index}"] .note-ink`);if(!el)return null;
   const r=el.getBoundingClientRect(),band=el.closest('.engraved-row').getBoundingClientRect(),horizontal=el.closest('.measure-scroll');
   return {rect:{left:r.left,right:r.right,top:band.top,bottom:band.bottom,height:band.height},clip:horizontal.getBoundingClientRect(),horizontal};
  };

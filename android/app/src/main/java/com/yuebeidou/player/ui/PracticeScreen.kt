@@ -2,7 +2,6 @@ package com.yuebeidou.player.ui
 
 import android.graphics.BitmapFactory
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -50,6 +49,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
@@ -122,17 +122,17 @@ fun PracticeScreen(
     }
     // A reveal is either an explicit one-shot request or continuous playback follow.
     // Direct, cancellable movement avoids queued animations fighting a new gesture.
-    LaunchedEffect(currentRow, session.follow, session.isAutoPlaying, session.revealToken,
+    LaunchedEffect(currentRow, session.followingCursor, session.revealToken,
         session.revealIndex, viewportHeight, notationAreas[currentRow]) {
         val token = session.revealToken
         val explicit = session.revealIndex != null
-        if (!explicit && (!session.follow || !session.isAutoPlaying)) return@LaunchedEffect
+        if (!explicit && !session.followingCursor) return@LaunchedEffect
         val row = if (explicit) PracticeRules.rowOfNote(manifest, session.revealIndex!!) else currentRow
         val position = visibleRows.indexOf(row)
         if (position < 0) return@LaunchedEffect
         fun allowed() = if (explicit) session.revealToken == token && session.revealIndex == session.cursor &&
             PracticeRules.rowOfNote(manifest, session.cursor) == row
-            else session.follow && session.isAutoPlaying && PracticeRules.rowOfNote(manifest, session.cursor) == row
+            else session.followingCursor && PracticeRules.rowOfNote(manifest, session.cursor) == row
         if (!allowed()) return@LaunchedEffect
         var item = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == position }
         if (item == null) {
@@ -164,6 +164,7 @@ fun PracticeScreen(
             highlightStatus = session.range != null,
             clearRange = session.range != null && !session.selecting,
             onClearRange = { session.clearRange() },
+            onFollowCurrent = if (session.follow) null else session::followCurrent,
             onBack = onBack,
             onSettings = { showSettings = true },
         )
@@ -179,28 +180,11 @@ fun PracticeScreen(
                         activeIndex = if (currentRow == row.index) session.cursor else -1,
                         range = session.range,
                         onNoteTap = { session.tapNote(it) },
-                        follow = session.follow && session.isAutoPlaying,
+                        follow = session.followingCursor,
                         revealToken = session.revealToken,
                         revealIndex = session.revealIndex,
                         onBrowse = { session.browse() },
                         onNotationArea = { notationAreas[row.index] = it },
-                    )
-                }
-            }
-            if (!session.follow) {
-                Surface(
-                    color = Color(0xFF252725),
-                    shape = MaterialTheme.shapes.small,
-                    modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp),
-                ) {
-                    Text(
-                        "回到当前音",
-                        color = Color.White,
-                        fontSize = 13.sp,
-                        modifier = Modifier
-                            .clickable { session.followCurrent() }
-                            .defaultMinSize(minHeight = 48.dp)
-                            .padding(horizontal = 12.dp, vertical = 14.dp),
                     )
                 }
             }
@@ -239,6 +223,7 @@ private fun PracticeTopBar(
     highlightStatus: Boolean,
     clearRange: Boolean,
     onClearRange: () -> Unit,
+    onFollowCurrent: (() -> Unit)?,
     onBack: () -> Unit,
     onSettings: () -> Unit,
 ) {
@@ -251,14 +236,25 @@ private fun PracticeTopBar(
                 onClick = onBack,
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
             ) { Text("曲目", fontSize = 13.sp) }
-            Text(title, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = INK)
-            Spacer(Modifier.width(12.dp))
-            Text(keyLabel, fontSize = 13.sp, color = SUBTLE)
-            Spacer(Modifier.width(10.dp))
-            Text(meter, fontSize = 13.sp, color = SUBTLE)
-            Spacer(Modifier.width(14.dp))
-            Text(status, fontSize = 12.sp, color = if (highlightStatus) GOLD else SUBTLE)
-            Spacer(Modifier.weight(1f))
+            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    title, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = INK,
+                    modifier = Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.width(12.dp))
+                Text(keyLabel, fontSize = 13.sp, color = SUBTLE)
+                Spacer(Modifier.width(10.dp))
+                Text(meter, fontSize = 13.sp, color = SUBTLE)
+                Spacer(Modifier.width(14.dp))
+                Text(status, fontSize = 12.sp, color = if (highlightStatus) GOLD else SUBTLE)
+            }
+            // 不覆盖谱面，最后一行超宽小节的右箭头也能一直点到。
+            if (onFollowCurrent != null) {
+                TextButton(
+                    onClick = onFollowCurrent,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                ) { Text("回到当前音", fontSize = 13.sp) }
+            }
             if (clearRange) {
                 // 「取消选段」放在顶栏：底栏按钮位置不随有无选段变化，播放键永远在同一处。
                 TextButton(

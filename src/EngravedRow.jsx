@@ -23,6 +23,8 @@ function Measure({segment,width,active,onSelect,row,passive,onInspect,previousTi
  return <g key={i} className="engraved-note" data-global-index={offset+segment.start+i} data-note-index={segment.start+i} role={passive?undefined:'button'} tabIndex="-1" aria-pressed={!passive&&active===segment.start+i} aria-label={'第'+(row.page+1)+'页第'+(row.line+1)+'行第'+(segment.start+i+1)+'音 '+label(n)} onClick={()=>onSelect&&!passive&&onSelect(segment.start+i)}>
  <circle className="note-anchor" data-index={segment.start+i} cx={p.cx} cy="22" r="0"/><rect className="note-hit" x={i?((positions[i-1].end+p.x)/2):0} y="23" width={(i+1<items.length?(p.end+positions[i+1].x)/2:content)-(i?((positions[i-1].end+p.x)/2):0)} height="62" fill="transparent"/>
  {endpointIds?.includes(n.id)&&<rect className="arc-endpoint" x={p.x-4} y="25" width={m.width+8} height="57" rx="5" fill="none" stroke="#a57b12" strokeWidth="2"/>}
+ {/* The transparent hit area reaches the barlines; only the printed symbols need to be visible. */}
+ <g className="note-ink">
  {m.acc>0&&<text x={p.x} y="56" fontSize="16">{n.accidental==='natural'?'♮':n.accidental}</text>}
  <text className="note-digit" x={p.x+m.acc} y="57" fontSize={fontSize}>{n.degree??'?'}</text>
  {n.octave>0&&!m.rest&&Array.from({length:Math.min(2,n.octave)},(_,j)=><circle key={j} cx={p.cx} cy={31-j*5} r="1.7"/>)}
@@ -30,6 +32,7 @@ function Measure({segment,width,active,onSelect,row,passive,onInspect,previousTi
  {m.dot&&<circle cx={p.x+m.acc+18} cy="48" r="1.7"/>}
  {Array.from({length:m.tail},(_,j)=>m.rest?<text key={j} x={p.x+17*(j+1)} y="57" fontSize={fontSize}>0</text>:<line key={j} x1={p.x+m.acc+17+j*10} y1="49" x2={p.x+m.acc+24+j*10} y2="49"/>)}
  {a.durationTicks===null&&<text className="unknown-duration" x={p.cx-4} y="83" fontSize="12">?</text>}
+ </g>
  </g>})}
  {/* Shared beam levels connect within the same metric group; barlines always separate beams. */}
  {items.flatMap((m,i)=>Array.from({length:m.lines},(_,level)=>{
